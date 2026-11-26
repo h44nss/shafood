@@ -18,7 +18,7 @@ ShaFood is a separate product and repository. Do not import, modify, or depend o
 - Product name: **ShaFood**.
 - Target: Indonesian local food businesses and UMKM.
 - Discovery geography: city and district (`kota/kabupaten` and `kecamatan`).
-- Discovery: show all active, published stores; rank matching customer city/district first. Do not hide stores outside the customer's area.
+- Discovery: by default (`Semua Daerah`), show all active, published stores; when customer selects a location and/or GPS radius (`nearbyOnly`), auto-filter to nearby/matching stores while letting the customer switch back to all stores anytime.
 - Merchant account: one merchant account owns at most one store in MVP.
 - Customer address: one primary address in MVP.
 - Cart: persistent server-side cart; multiple products allowed, but all items must belong to one store.
@@ -146,7 +146,7 @@ The customer must press Send in WhatsApp. Do not claim that ShaFood sent the mes
 
 - Store and customer location fields must support province, city/regency, district, and free-text street address.
 - MVP matching priority is exact normalized city + district match, then city match, then other active stores.
-- All eligible stores remain discoverable; location affects ranking, not visibility.
+- Default discovery keeps all eligible stores discoverable; when location or radius filtering (`nearbyOnly`) is active, restrict results to matching nearby stores with one-click reset to all stores.
 - If customer location is not available, use the default marketplace ranking.
 - Do not invent precise distance or "nearest" labels without valid coordinates and a distance calculation.
 - Search and filters must be applied server-side and paginated.

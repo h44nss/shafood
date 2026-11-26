@@ -1,6 +1,11 @@
 import { prisma } from '@/lib/prisma';
 import { CategoryService } from '@/services/category.service';
-import { calculateHaversineKm, DEFAULT_REACH_RADIUS_KM, isValidCoordinatePair } from '@/lib/geo';
+import {
+  calculateHaversineKm,
+  DEFAULT_REACH_RADIUS_KM,
+  isValidCoordinatePair,
+  normalizeIndonesianRegionName,
+} from '@/lib/geo';
 import { Prisma } from '@prisma/client';
 
 export interface LocationRankingCriteria {
@@ -11,7 +16,7 @@ export interface LocationRankingCriteria {
 export class MarketplaceService {
   /**
    * Calculates the location ranking tier for a store:
-   * Tier 1: Exact district AND city match
+   * Tier 1: Exact district AND city match (or district match if city omitted)
    * Tier 2: Same city match
    * Tier 3: Other active published stores
    */
@@ -21,14 +26,21 @@ export class MarketplaceService {
     targetCity?: string,
     targetDistrict?: string
   ): { tier: number; label: string } {
-    if (!targetCity) {
+    const sCity = normalizeIndonesianRegionName(storeCity).toLowerCase();
+    const sDistrict = normalizeIndonesianRegionName(storeDistrict).toLowerCase();
+    const tCity = normalizeIndonesianRegionName(targetCity).toLowerCase();
+    const tDistrict = normalizeIndonesianRegionName(targetDistrict).toLowerCase();
+
+    if (!tCity && !tDistrict) {
       return { tier: 3, label: 'Toko UMKM' };
     }
 
-    const sCity = storeCity.trim().toLowerCase();
-    const sDistrict = storeDistrict.trim().toLowerCase();
-    const tCity = targetCity.trim().toLowerCase();
-    const tDistrict = targetDistrict?.trim().toLowerCase();
+    if (!tCity && tDistrict) {
+      if (sDistrict === tDistrict) {
+        return { tier: 1, label: 'Di Kecamatan Anda' };
+      }
+      return { tier: 3, label: 'Luar Daerah' };
+    }
 
     if (tDistrict && sCity === tCity && sDistrict === tDistrict) {
       return { tier: 1, label: 'Di Kecamatan Anda' };
@@ -39,6 +51,42 @@ export class MarketplaceService {
     }
 
     return { tier: 3, label: 'Luar Kota' };
+  }
+
+  /**
+   * Determines whether a ranked store/product passes strict nearby filtering
+   * when the buyer has actively selected a location and/or GPS radius.
+   */
+  static isWithinNearbyFilter(
+    proximity: { tier: number; withinReach: boolean | null },
+    criteria: { city?: string; district?: string; lat?: number; lng?: number }
+  ): boolean {
+    const hasGps = isValidCoordinatePair(criteria.lat, criteria.lng);
+    const hasCity = Boolean(criteria.city?.trim());
+    const hasDistrict = Boolean(criteria.district?.trim());
+
+    if (!hasGps && !hasCity && !hasDistrict) {
+      return true;
+    }
+
+    if (hasGps) {
+      if (proximity.withinReach !== null) {
+        return proximity.withinReach;
+      }
+      // Fallback when store lacks coordinates: match detected region tier
+      if (hasDistrict) return proximity.tier === 1;
+      if (hasCity) return proximity.tier <= 2;
+      return false;
+    }
+
+    // Manual region filter without GPS coordinates
+    if (hasDistrict) {
+      return proximity.tier === 1;
+    }
+    if (hasCity) {
+      return proximity.tier <= 2;
+    }
+    return true;
   }
 
   /**
@@ -80,7 +128,8 @@ export class MarketplaceService {
 
       const sameCity =
         criteria.city &&
-        store.city.trim().toLowerCase() === criteria.city.trim().toLowerCase();
+        normalizeIndonesianRegionName(store.city).toLowerCase() ===
+          normalizeIndonesianRegionName(criteria.city).toLowerCase();
 
       return {
         tier: sameCity ? 2 : 3,
@@ -115,6 +164,7 @@ export class MarketplaceService {
     lat?: number;
     lng?: number;
     radiusKm?: number;
+    nearbyOnly?: boolean;
     q?: string;
     categoryId?: string;
     sortBy?: 'location' | 'products_desc' | 'newest' | 'name_asc';
@@ -188,7 +238,7 @@ export class MarketplaceService {
     const radiusKm = query.radiusKm && query.radiusKm > 0 ? query.radiusKm : DEFAULT_REACH_RADIUS_KM;
 
     // Compute ranking tier and optional distance for every store
-    const rankedStores = allStores.map((store) => {
+    const mappedStores = allStores.map((store) => {
       const proximity = this.evaluateStoreProximity(store, {
         city: query.city,
         district: query.district,
@@ -205,6 +255,17 @@ export class MarketplaceService {
         withinReach: proximity.withinReach,
       };
     });
+
+    const rankedStores = query.nearbyOnly
+      ? mappedStores.filter((s) =>
+          this.isWithinNearbyFilter(s, {
+            city: query.city,
+            district: query.district,
+            lat: query.lat,
+            lng: query.lng,
+          })
+        )
+      : mappedStores;
 
     // Sort according to requested sortBy
     const sortBy = query.sortBy || 'location';
@@ -253,6 +314,7 @@ export class MarketplaceService {
         limit,
         totalPages: Math.ceil(total / limit),
         sortBy,
+        nearbyOnly: Boolean(query.nearbyOnly),
         availableLocations: allPublishedRegions,
         filterLocation: {
           city: query.city || null,
@@ -318,6 +380,7 @@ export class MarketplaceService {
     lat?: number;
     lng?: number;
     radiusKm?: number;
+    nearbyOnly?: boolean;
     sortBy?: 'location' | 'price_asc' | 'price_desc' | 'newest';
     page?: number;
     limit?: number;
@@ -368,7 +431,7 @@ export class MarketplaceService {
     const radiusKm = query.radiusKm && query.radiusKm > 0 ? query.radiusKm : DEFAULT_REACH_RADIUS_KM;
 
     // Rank products based on hybrid store proximity
-    const rankedProducts = allProducts.map((p) => {
+    const mappedProducts = allProducts.map((p) => {
       const proximity = this.evaluateStoreProximity(p.store, {
         city: query.city,
         district: query.district,
@@ -386,6 +449,17 @@ export class MarketplaceService {
         withinReach: proximity.withinReach,
       };
     });
+
+    const rankedProducts = query.nearbyOnly
+      ? mappedProducts.filter((p) =>
+          this.isWithinNearbyFilter(p, {
+            city: query.city,
+            district: query.district,
+            lat: query.lat,
+            lng: query.lng,
+          })
+        )
+      : mappedProducts;
 
     const sortBy = query.sortBy || 'location';
     rankedProducts.sort((a, b) => {

@@ -17,6 +17,7 @@ export async function GET(request: NextRequest) {
   const lng = lngRaw !== null ? parseFloat(lngRaw) : undefined;
   const radiusKm = radiusRaw !== null ? parseFloat(radiusRaw) : undefined;
   const sortParam = searchParams.get('sortBy');
+  const nearbyOnly = searchParams.get('nearbyOnly') === 'true';
   const sortBy =
     sortParam === 'price_asc' || sortParam === 'price_desc' || sortParam === 'newest'
       ? sortParam
@@ -33,6 +34,7 @@ export async function GET(request: NextRequest) {
       lat,
       lng,
       radiusKm,
+      nearbyOnly,
       sortBy,
       page,
       limit,

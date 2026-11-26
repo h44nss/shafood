@@ -33,6 +33,7 @@ import Avatar from '@mui/material/Avatar';
 import Skeleton from '@mui/material/Skeleton';
 import Divider from '@mui/material/Divider';
 import CircularProgress from '@mui/material/CircularProgress';
+import LinearProgress from '@mui/material/LinearProgress';
 import StorefrontIcon from '@mui/icons-material/Storefront';
 import LocationOnIcon from '@mui/icons-material/LocationOn';
 import FastfoodIcon from '@mui/icons-material/Fastfood';
@@ -53,6 +54,7 @@ import WhatsAppIcon from '@mui/icons-material/WhatsApp';
 import CartDrawer, { CartData } from '@/components/CartDrawer';
 import ProfileMenu from '@/components/ProfileMenu';
 import FoodVisual from '@/components/FoodVisual';
+import { calculateHaversineKm, DEFAULT_REACH_RADIUS_KM } from '@/lib/geo';
 
 interface Category {
   id: string;
@@ -110,6 +112,22 @@ type SortOption =
   | 'newest'
   | 'name_asc';
 
+type LocationMode = 'all' | 'gps' | 'manual';
+
+interface StoredLocationPref {
+  mode: LocationMode;
+  lat: number | null;
+  lng: number | null;
+  city: string;
+  district: string;
+  radiusKm: number;
+  nearbyOnly: boolean;
+  timestamp: number;
+}
+
+const LOCATION_PREF_KEY = 'shafood_location_pref';
+const STAY_MOVEMENT_THRESHOLD_KM = 0.15;
+
 export default function HomePage() {
   const router = useRouter();
   const [categories, setCategories] = useState<Category[]>([]);
@@ -118,7 +136,10 @@ export default function HomePage() {
   const [products, setProducts] = useState<ProductItem[]>([]);
   const [availableLocations, setAvailableLocations] = useState<RegionOption[]>([]);
   const [loading, setLoading] = useState(true);
+  const [isUpdating, setIsUpdating] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const hasLoadedOnceRef = React.useRef(false);
+  const feedAbortRef = React.useRef<AbortController | null>(null);
 
   // Cart & buyer role state
   const [userRole, setUserRole] = useState<string | null>(null);
@@ -141,87 +162,167 @@ export default function HomePage() {
   // Location modal state
   const [locationDialogOpen, setLocationDialogOpen] = useState(false);
 
-  // Search, sort, and location input state
+  // Search, sort, and location input state (default: Semua Daerah until chosen/restored)
   const [searchInput, setSearchInput] = useState('');
   const [debouncedSearch, setDebouncedSearch] = useState('');
   const [sortBy, setSortBy] = useState<SortOption>('location');
 
-  const [cityInput, setCityInput] = useState('Tangerang Selatan');
-  const [districtInput, setDistrictInput] = useState('Pondok Aren');
-  const [appliedCity, setAppliedCity] = useState('Tangerang Selatan');
-  const [appliedDistrict, setAppliedDistrict] = useState('Pondok Aren');
+  const [cityInput, setCityInput] = useState('');
+  const [districtInput, setDistrictInput] = useState('');
+  const [appliedCity, setAppliedCity] = useState('');
+  const [appliedDistrict, setAppliedDistrict] = useState('');
 
-  // GPS & reachability radius state
+  // GPS, reachability radius, and stay-in-place auto-filter state
   const [userLat, setUserLat] = useState<number | null>(null);
   const [userLng, setUserLng] = useState<number | null>(null);
-  const [radiusKm, setRadiusKm] = useState<number>(10);
+  const [radiusKm, setRadiusKm] = useState<number>(DEFAULT_REACH_RADIUS_KM);
+  const [locationMode, setLocationMode] = useState<LocationMode>('all');
+  const [nearbyOnly, setNearbyOnly] = useState<boolean>(false);
+  const [locationReady, setLocationReady] = useState<boolean>(false);
   const [detectingGps, setDetectingGps] = useState(false);
   const [gpsStatusText, setGpsStatusText] = useState<string | null>(null);
 
-  const detectBrowserLocation = useCallback((isAutoInit = false) => {
-    if (typeof window === 'undefined' || !navigator.geolocation) {
-      if (!isAutoInit) {
-        setGpsStatusText('Browser tidak mendukung deteksi lokasi GPS.');
-      }
-      return;
-    }
+  const coordsRef = React.useRef<{ lat: number | null; lng: number | null; city: string; district: string }>({
+    lat: null,
+    lng: null,
+    city: '',
+    district: '',
+  });
+  coordsRef.current = { lat: userLat, lng: userLng, city: appliedCity, district: appliedDistrict };
 
-    setDetectingGps(true);
-    setGpsStatusText('Mendeteksi lokasi Anda...');
-
-    navigator.geolocation.getCurrentPosition(
-      async (pos) => {
-        const lat = Number(pos.coords.latitude.toFixed(6));
-        const lng = Number(pos.coords.longitude.toFixed(6));
-        setUserLat(lat);
-        setUserLng(lng);
-        setSortBy('location');
-
-        try {
-          const geoRes = await fetch(`/api/v1/public/geocode?lat=${lat}&lng=${lng}`);
-          const geoJson = await geoRes.json().catch(() => null);
-          const detectedCity = geoJson?.data?.city || '';
-          const detectedDistrict = geoJson?.data?.district || '';
-
-          if (detectedCity) {
-            setCityInput(detectedCity);
-            setAppliedCity(detectedCity);
-          }
-          if (detectedDistrict) {
-            setDistrictInput(detectedDistrict);
-            setAppliedDistrict(detectedDistrict);
-          }
-
-          const pref = {
-            lat,
-            lng,
-            city: detectedCity,
-            district: detectedDistrict,
-            timestamp: Date.now(),
-          };
-          localStorage.setItem('shafood_location_pref', JSON.stringify(pref));
-          setGpsStatusText(
-            detectedDistrict || detectedCity
-              ? `GPS Aktif: ${detectedDistrict ? `${detectedDistrict}, ` : ''}${detectedCity}`
-              : 'Koordinat GPS aktif untuk rekomendasi jarak terdekat'
-          );
-        } catch {
-          setGpsStatusText('Koordinat GPS aktif untuk rekomendasi jarak terdekat');
-        } finally {
-          setDetectingGps(false);
-        }
-      },
-      () => {
-        setDetectingGps(false);
-        if (!isAutoInit) {
-          setGpsStatusText('Izin lokasi ditolak. Anda tetap bisa memilih daerah secara manual.');
-        } else {
-          setGpsStatusText(null);
-        }
-      },
-      { enableHighAccuracy: false, timeout: 8000, maximumAge: 300000 }
-    );
+  const persistLocationPref = useCallback((pref: Omit<StoredLocationPref, 'timestamp'>) => {
+    try {
+      localStorage.setItem(
+        LOCATION_PREF_KEY,
+        JSON.stringify({ ...pref, timestamp: Date.now() })
+      );
+    } catch {}
   }, []);
+
+  const applyGpsCoordinates = useCallback(
+    async (lat: number, lng: number, activeRadiusKm: number, silentIfSameSpot = false) => {
+      const prev = coordsRef.current;
+      if (prev.lat !== null && prev.lng !== null) {
+        const movedKm = calculateHaversineKm(prev.lat, prev.lng, lat, lng);
+        if (movedKm < STAY_MOVEMENT_THRESHOLD_KM) {
+          if (!silentIfSameSpot) {
+            setLocationMode('gps');
+            setNearbyOnly(true);
+            setSortBy('location');
+            setGpsStatusText(
+              prev.district || prev.city
+                ? `GPS Aktif (tetap di lokasi): ${prev.district ? `${prev.district}, ` : ''}${prev.city}`
+                : 'GPS aktif di lokasi yang sama'
+            );
+            persistLocationPref({
+              mode: 'gps',
+              lat: prev.lat,
+              lng: prev.lng,
+              city: prev.city,
+              district: prev.district,
+              radiusKm: activeRadiusKm,
+              nearbyOnly: true,
+            });
+          }
+          setDetectingGps(false);
+          return;
+        }
+      }
+
+      setUserLat(lat);
+      setUserLng(lng);
+      setLocationMode('gps');
+      setNearbyOnly(true);
+      setSortBy('location');
+
+      let detectedCity = prev.city;
+      let detectedDistrict = prev.district;
+
+      try {
+        const geoRes = await fetch(`/api/v1/public/geocode?lat=${lat}&lng=${lng}`);
+        const geoJson = await geoRes.json().catch(() => null);
+        detectedCity = geoJson?.data?.city || '';
+        detectedDistrict = geoJson?.data?.district || '';
+
+        setCityInput(detectedCity);
+        setAppliedCity(detectedCity);
+        setDistrictInput(detectedDistrict);
+        setAppliedDistrict(detectedDistrict);
+
+        setGpsStatusText(
+          detectedDistrict || detectedCity
+            ? `GPS Aktif: ${detectedDistrict ? `${detectedDistrict}, ` : ''}${detectedCity}`
+            : 'Koordinat GPS aktif untuk toko terdekat'
+        );
+      } catch {
+        setGpsStatusText('Koordinat GPS aktif untuk toko terdekat');
+      } finally {
+        persistLocationPref({
+          mode: 'gps',
+          lat,
+          lng,
+          city: detectedCity,
+          district: detectedDistrict,
+          radiusKm: activeRadiusKm,
+          nearbyOnly: true,
+        });
+        setDetectingGps(false);
+      }
+    },
+    [persistLocationPref]
+  );
+
+  const detectBrowserLocation = useCallback(
+    (isAutoInit = false, overrideRadius?: number) => {
+      if (typeof window === 'undefined' || !navigator.geolocation) {
+        if (!isAutoInit) {
+          setGpsStatusText('Browser tidak mendukung deteksi lokasi GPS.');
+        } else {
+          persistLocationPref({
+            mode: 'all',
+            lat: null,
+            lng: null,
+            city: '',
+            district: '',
+            radiusKm: overrideRadius ?? radiusKm,
+            nearbyOnly: false,
+          });
+        }
+        return;
+      }
+
+      if (!isAutoInit) {
+        setDetectingGps(true);
+        setGpsStatusText('Mendeteksi lokasi Anda...');
+      }
+
+      navigator.geolocation.getCurrentPosition(
+        (pos) => {
+          const lat = Number(pos.coords.latitude.toFixed(6));
+          const lng = Number(pos.coords.longitude.toFixed(6));
+          void applyGpsCoordinates(lat, lng, overrideRadius ?? radiusKm, isAutoInit);
+        },
+        () => {
+          setDetectingGps(false);
+          if (!isAutoInit) {
+            setGpsStatusText('Izin lokasi ditolak. Anda tetap bisa memilih daerah secara manual.');
+          } else {
+            persistLocationPref({
+              mode: 'all',
+              lat: null,
+              lng: null,
+              city: '',
+              district: '',
+              radiusKm: overrideRadius ?? radiusKm,
+              nearbyOnly: false,
+            });
+          }
+        },
+        { enableHighAccuracy: false, timeout: 8000, maximumAge: 300000 }
+      );
+    },
+    [applyGpsCoordinates, persistLocationPref, radiusKm]
+  );
 
   const fetchCart = useCallback(async () => {
     const token = localStorage.getItem('shafood_token');
@@ -248,34 +349,55 @@ export default function HomePage() {
     } catch {}
   }, []);
 
-  // Init location (cached GPS < 15m -> saved customer address -> auto GPS detect) & active cart
+  // Init location from persisted preference (stay without flashing) -> customer address -> silent GPS on first visit
   useEffect(() => {
     const token = localStorage.getItem('shafood_token');
     const userStr = localStorage.getItem('shafood_user');
 
-    let usedCachedOrProfileLocation = false;
+    let restoredFromPref = false;
+    let savedMode: LocationMode = 'all';
 
     try {
-      const prefRaw = localStorage.getItem('shafood_location_pref');
+      const prefRaw = localStorage.getItem(LOCATION_PREF_KEY);
       if (prefRaw) {
-        const pref = JSON.parse(prefRaw);
-        if (pref.timestamp && Date.now() - pref.timestamp < 15 * 60 * 1000) {
-          if (typeof pref.lat === 'number' && typeof pref.lng === 'number') {
-            setUserLat(pref.lat);
-            setUserLng(pref.lng);
-            usedCachedOrProfileLocation = true;
-          }
-          if (pref.city) {
-            setCityInput(pref.city);
-            setAppliedCity(pref.city);
-          }
-          if (pref.district) {
-            setDistrictInput(pref.district);
-            setAppliedDistrict(pref.district);
-          }
-          if (pref.district || pref.city) {
-            setGpsStatusText(`GPS Aktif: ${pref.district ? `${pref.district}, ` : ''}${pref.city || ''}`);
-          }
+        const pref: Partial<StoredLocationPref> = JSON.parse(prefRaw);
+        restoredFromPref = true;
+        savedMode = pref.mode || (typeof pref.lat === 'number' ? 'gps' : pref.city || pref.district ? 'manual' : 'all');
+
+        const savedRadius =
+          typeof pref.radiusKm === 'number' && pref.radiusKm > 0 ? pref.radiusKm : DEFAULT_REACH_RADIUS_KM;
+        setRadiusKm(savedRadius);
+
+        if (savedMode === 'gps' && typeof pref.lat === 'number' && typeof pref.lng === 'number') {
+          setLocationMode('gps');
+          setUserLat(pref.lat);
+          setUserLng(pref.lng);
+          setCityInput(pref.city || '');
+          setAppliedCity(pref.city || '');
+          setDistrictInput(pref.district || '');
+          setAppliedDistrict(pref.district || '');
+          setNearbyOnly(pref.nearbyOnly ?? true);
+          coordsRef.current = {
+            lat: pref.lat,
+            lng: pref.lng,
+            city: pref.city || '',
+            district: pref.district || '',
+          };
+          setGpsStatusText(
+            pref.district || pref.city
+              ? `GPS Aktif: ${pref.district ? `${pref.district}, ` : ''}${pref.city || ''}`
+              : 'Koordinat GPS aktif untuk toko terdekat'
+          );
+        } else if (savedMode === 'manual' && (pref.city || pref.district)) {
+          setLocationMode('manual');
+          setCityInput(pref.city || '');
+          setAppliedCity(pref.city || '');
+          setDistrictInput(pref.district || '');
+          setAppliedDistrict(pref.district || '');
+          setNearbyOnly(pref.nearbyOnly ?? true);
+        } else {
+          setLocationMode('all');
+          setNearbyOnly(false);
         }
       }
     } catch {}
@@ -286,38 +408,84 @@ export default function HomePage() {
         setUserRole(u.role || null);
         if (u.role === 'CUSTOMER') {
           fetchCart();
-          if (!usedCachedOrProfileLocation) {
+          if (!restoredFromPref) {
             fetch('/api/v1/customer/address', {
               headers: { Authorization: `Bearer ${token}` },
             })
               .then((res) => res.json())
               .then((json) => {
-                if (json.success && json.data) {
-                  if (json.data.city) {
-                    setCityInput(json.data.city);
-                    setAppliedCity(json.data.city);
-                  }
-                  if (json.data.district) {
-                    setDistrictInput(json.data.district);
-                    setAppliedDistrict(json.data.district);
-                  }
+                if (json.success && json.data && (json.data.city || json.data.district)) {
+                  const nextCity = json.data.city || '';
+                  const nextDistrict = json.data.district || '';
+                  setLocationMode('manual');
+                  setCityInput(nextCity);
+                  setAppliedCity(nextCity);
+                  setDistrictInput(nextDistrict);
+                  setAppliedDistrict(nextDistrict);
+                  setNearbyOnly(true);
+                  persistLocationPref({
+                    mode: 'manual',
+                    lat: null,
+                    lng: null,
+                    city: nextCity,
+                    district: nextDistrict,
+                    radiusKm: DEFAULT_REACH_RADIUS_KM,
+                    nearbyOnly: true,
+                  });
+                  setLocationReady(true);
                 } else {
+                  setLocationReady(true);
                   detectBrowserLocation(true);
                 }
               })
-              .catch(() => detectBrowserLocation(true));
+              .catch(() => {
+                setLocationReady(true);
+                detectBrowserLocation(true);
+              });
             return;
           }
         }
       } catch {}
     }
 
-    if (!usedCachedOrProfileLocation) {
+    setLocationReady(true);
+    if (!restoredFromPref) {
+      detectBrowserLocation(true);
+    } else if (savedMode === 'gps') {
+      // Silently verify whether user moved >= 150m; if staying in same spot, does nothing
       detectBrowserLocation(true);
     }
-  }, [fetchCart, detectBrowserLocation]);
+  }, [fetchCart, detectBrowserLocation, persistLocationPref]);
 
-  // Debounce search text & manual city/district inputs cleanly
+  // Passive location watcher while in GPS mode: stays completely idle while user stays within 150m
+  useEffect(() => {
+    if (locationMode !== 'gps' || typeof window === 'undefined' || !navigator.geolocation) {
+      return;
+    }
+
+    const watchId = navigator.geolocation.watchPosition(
+      (pos) => {
+        const lat = Number(pos.coords.latitude.toFixed(6));
+        const lng = Number(pos.coords.longitude.toFixed(6));
+        const prev = coordsRef.current;
+        if (prev.lat !== null && prev.lng !== null) {
+          const movedKm = calculateHaversineKm(prev.lat, prev.lng, lat, lng);
+          if (movedKm < STAY_MOVEMENT_THRESHOLD_KM) {
+            return;
+          }
+        }
+        void applyGpsCoordinates(lat, lng, radiusKm, true);
+      },
+      () => {},
+      { enableHighAccuracy: false, maximumAge: 60000, timeout: 10000 }
+    );
+
+    return () => {
+      navigator.geolocation.clearWatch(watchId);
+    };
+  }, [locationMode, radiusKm, applyGpsCoordinates]);
+
+  // Debounce search text cleanly
   useEffect(() => {
     const timer = setTimeout(() => {
       setDebouncedSearch(searchInput.trim());
@@ -325,22 +493,67 @@ export default function HomePage() {
     return () => clearTimeout(timer);
   }, [searchInput]);
 
+  // Debounce manual city/district edits and auto-activate nearby filter + stay persistence
   useEffect(() => {
+    if (!locationReady || locationMode === 'gps') return;
+
     const timer = setTimeout(() => {
-      setAppliedCity(cityInput.trim());
-      setAppliedDistrict(districtInput.trim());
+      const nextCity = cityInput.trim();
+      const nextDistrict = districtInput.trim();
+      setAppliedCity(nextCity);
+      setAppliedDistrict(nextDistrict);
+
+      if (nextCity || nextDistrict) {
+        setLocationMode('manual');
+        setNearbyOnly((prev) => (prev ? prev : true));
+        persistLocationPref({
+          mode: 'manual',
+          lat: null,
+          lng: null,
+          city: nextCity,
+          district: nextDistrict,
+          radiusKm,
+          nearbyOnly: true,
+        });
+      } else if (locationMode === 'manual') {
+        setLocationMode('all');
+        setNearbyOnly(false);
+        persistLocationPref({
+          mode: 'all',
+          lat: null,
+          lng: null,
+          city: '',
+          district: '',
+          radiusKm,
+          nearbyOnly: false,
+        });
+      }
     }, 280);
     return () => clearTimeout(timer);
-  }, [cityInput, districtInput]);
+  }, [cityInput, districtInput, locationReady, locationMode, radiusKm, persistLocationPref]);
 
   const loadFeed = useCallback(async () => {
-    setLoading(true);
+    if (!locationReady) return;
+
+    feedAbortRef.current?.abort();
+    const controller = new AbortController();
+    feedAbortRef.current = controller;
+
+    if (!hasLoadedOnceRef.current) {
+      setLoading(true);
+    } else {
+      setIsUpdating(true);
+    }
     setError(null);
+
     try {
       const storeSort =
         sortBy === 'price_asc' || sortBy === 'price_desc' ? 'location' : sortBy;
       const productSort =
         sortBy === 'products_desc' || sortBy === 'name_asc' ? 'location' : sortBy;
+
+      const hasActiveLocation = Boolean(appliedCity || appliedDistrict || (userLat !== null && userLng !== null));
+      const applyStrictNearby = hasActiveLocation && nearbyOnly;
 
       const storeParams = new URLSearchParams();
       if (appliedCity) storeParams.set('city', appliedCity);
@@ -350,6 +563,7 @@ export default function HomePage() {
         storeParams.set('lng', String(userLng));
         storeParams.set('radiusKm', String(radiusKm));
       }
+      if (applyStrictNearby) storeParams.set('nearbyOnly', 'true');
       if (debouncedSearch) storeParams.set('q', debouncedSearch);
       if (selectedCategoryId) storeParams.set('categoryId', selectedCategoryId);
       storeParams.set('sortBy', storeSort);
@@ -362,20 +576,23 @@ export default function HomePage() {
         productParams.set('lng', String(userLng));
         productParams.set('radiusKm', String(radiusKm));
       }
+      if (applyStrictNearby) productParams.set('nearbyOnly', 'true');
       if (debouncedSearch) productParams.set('q', debouncedSearch);
       if (selectedCategoryId) productParams.set('categoryId', selectedCategoryId);
       productParams.set('sortBy', productSort);
       productParams.set('limit', '12');
 
       const [storeRes, prodRes, catRes] = await Promise.all([
-        fetch(`/api/v1/public/stores?${storeParams.toString()}`),
-        fetch(`/api/v1/public/products?${productParams.toString()}`),
-        fetch('/api/v1/public/categories'),
+        fetch(`/api/v1/public/stores?${storeParams.toString()}`, { signal: controller.signal }),
+        fetch(`/api/v1/public/products?${productParams.toString()}`, { signal: controller.signal }),
+        fetch('/api/v1/public/categories', { signal: controller.signal }),
       ]);
 
       const storeJson = await storeRes.json().catch(() => null);
       const prodJson = await prodRes.json().catch(() => null);
       const catJson = await catRes.json().catch(() => null);
+
+      if (controller.signal.aborted) return;
 
       if (catRes.ok && catJson?.success) {
         setCategories(catJson.data);
@@ -393,18 +610,35 @@ export default function HomePage() {
       if (prodRes.ok && prodJson?.success) {
         setProducts(prodJson.data);
       }
-    } catch {
+    } catch (err) {
+      if ((err as Error)?.name === 'AbortError') return;
       setError('Gagal menghubungi server');
     } finally {
-      setLoading(false);
+      if (!controller.signal.aborted) {
+        hasLoadedOnceRef.current = true;
+        setLoading(false);
+        setIsUpdating(false);
+      }
     }
-  }, [appliedCity, appliedDistrict, userLat, userLng, radiusKm, debouncedSearch, selectedCategoryId, sortBy]);
+  }, [
+    locationReady,
+    appliedCity,
+    appliedDistrict,
+    userLat,
+    userLng,
+    radiusKm,
+    nearbyOnly,
+    debouncedSearch,
+    selectedCategoryId,
+    sortBy,
+  ]);
 
   useEffect(() => {
-    loadFeed();
+    void loadFeed();
   }, [loadFeed]);
 
   const handleApplyPresetLocation = (newCity: string, newDistrict: string) => {
+    setLocationMode('manual');
     setUserLat(null);
     setUserLng(null);
     setGpsStatusText(null);
@@ -412,6 +646,67 @@ export default function HomePage() {
     setDistrictInput(newDistrict);
     setAppliedCity(newCity);
     setAppliedDistrict(newDistrict);
+    setNearbyOnly(true);
+    setSortBy('location');
+    persistLocationPref({
+      mode: 'manual',
+      lat: null,
+      lng: null,
+      city: newCity,
+      district: newDistrict,
+      radiusKm,
+      nearbyOnly: true,
+    });
+  };
+
+  const handleRadiusChange = (nextRadius: number) => {
+    setRadiusKm(nextRadius);
+    setSortBy('location');
+
+    if (userLat !== null && userLng !== null) {
+      setNearbyOnly(true);
+      persistLocationPref({
+        mode: 'gps',
+        lat: userLat,
+        lng: userLng,
+        city: appliedCity,
+        district: appliedDistrict,
+        radiusKm: nextRadius,
+        nearbyOnly: true,
+      });
+      return;
+    }
+
+    if (appliedCity || appliedDistrict) {
+      setNearbyOnly(true);
+      persistLocationPref({
+        mode: 'manual',
+        lat: null,
+        lng: null,
+        city: appliedCity,
+        district: appliedDistrict,
+        radiusKm: nextRadius,
+        nearbyOnly: true,
+      });
+      detectBrowserLocation(false, nextRadius);
+      return;
+    }
+
+    detectBrowserLocation(false, nextRadius);
+  };
+
+  const handleToggleNearbyOnly = () => {
+    const nextNearby = !nearbyOnly;
+    setNearbyOnly(nextNearby);
+    persistLocationPref({
+      mode: userLat !== null && userLng !== null ? 'gps' : appliedCity || appliedDistrict ? 'manual' : 'all',
+      lat: userLat,
+      lng: userLng,
+      city: appliedCity,
+      district: appliedDistrict,
+      radiusKm,
+      nearbyOnly: nextNearby,
+    });
   };
 
   const handleResetAllFilters = () => {
@@ -422,14 +717,24 @@ export default function HomePage() {
   };
 
   const handleResetLocation = () => {
+    setLocationMode('all');
     setUserLat(null);
     setUserLng(null);
     setGpsStatusText(null);
-    localStorage.removeItem('shafood_location_pref');
     setCityInput('');
     setDistrictInput('');
     setAppliedCity('');
     setAppliedDistrict('');
+    setNearbyOnly(false);
+    persistLocationPref({
+      mode: 'all',
+      lat: null,
+      lng: null,
+      city: '',
+      district: '',
+      radiusKm,
+      nearbyOnly: false,
+    });
   };
 
   const handleAddToCart = async (product: ProductItem, replace = false) => {
@@ -570,8 +875,11 @@ export default function HomePage() {
 
   const hasActiveFilter = Boolean(debouncedSearch || selectedCategoryId);
   const hasLocationInput = Boolean(appliedCity || appliedDistrict);
+  const hasLocationFilter = Boolean(hasLocationInput || (userLat !== null && userLng !== null));
+  const isNearbyFilterActive = hasLocationFilter && nearbyOnly;
   const noLocalStoreMatch =
     hasLocationInput &&
+    !nearbyOnly &&
     stores.length > 0 &&
     !stores.some((s) => s.tier === 1 || s.tier === 2);
 
@@ -898,6 +1206,54 @@ export default function HomePage() {
               ))}
             </Stack>
           )}
+
+          {hasLocationFilter && (
+            <Stack
+              direction="row"
+              spacing={1}
+              alignItems="center"
+              flexWrap="wrap"
+              useFlexGap
+              sx={{ mt: 1.75, pt: 1.5, borderTop: '1px dashed #E7E2DA' }}
+            >
+              <Chip
+                size="small"
+                icon={<LocationOnIcon fontSize="small" />}
+                label={
+                  nearbyOnly
+                    ? userLat !== null
+                      ? `Filter Terdekat Aktif (≤ ${radiusKm} km)`
+                      : `Filter Area: ${appliedDistrict ? `${appliedDistrict}, ` : ''}${appliedCity}`
+                    : 'Mode: Semua Daerah (Urut Terdekat)'
+                }
+                color={nearbyOnly ? 'primary' : 'default'}
+                variant={nearbyOnly ? 'filled' : 'outlined'}
+                clickable
+                onClick={handleToggleNearbyOnly}
+              />
+              {userLat !== null && (
+                <FormControl size="small" sx={{ minWidth: 120 }}>
+                  <Select
+                    value={radiusKm}
+                    onChange={(e) => handleRadiusChange(Number(e.target.value))}
+                    sx={{ height: 30, fontSize: '0.8rem', borderRadius: 999, bgcolor: '#FAF8F5' }}
+                  >
+                    <MenuItem value={2}>Radius 2 km</MenuItem>
+                    <MenuItem value={5}>Radius 5 km</MenuItem>
+                    <MenuItem value={10}>Radius 10 km</MenuItem>
+                    <MenuItem value={20}>Radius 20 km</MenuItem>
+                  </Select>
+                </FormControl>
+              )}
+              <Button size="small" color="inherit" onClick={handleResetLocation} sx={{ fontSize: '0.78rem' }}>
+                Tampilkan Semua Toko
+              </Button>
+            </Stack>
+          )}
+
+          {isUpdating && (
+            <LinearProgress sx={{ mt: 1.5, borderRadius: 1, height: 3 }} />
+          )}
         </Box>
 
         {error && (
@@ -951,7 +1307,11 @@ export default function HomePage() {
                   <Typography variant="body2" color="text.secondary">
                     {selectedCategoryName ? `Kategori: ${selectedCategoryName} • ` : ''}
                     {debouncedSearch ? `Kata kunci: "${debouncedSearch}" • ` : ''}
-                    {userLat !== null && sortBy === 'location'
+                    {isNearbyFilterActive
+                      ? userLat !== null
+                        ? `Menampilkan toko terdekat dalam radius ${radiusKm} km${hasLocationInput ? ` (${appliedDistrict ? `${appliedDistrict}, ` : ''}${appliedCity})` : ''}`
+                        : `Menampilkan menu di ${appliedDistrict ? `${appliedDistrict}, ` : ''}${appliedCity}`
+                      : userLat !== null && sortBy === 'location'
                       ? `Diurutkan berdasarkan GPS (radius ${radiusKm} km)${hasLocationInput ? ` • ${appliedDistrict ? `${appliedDistrict}, ` : ''}${appliedCity}` : ''}`
                       : hasLocationInput
                       ? `Prioritas daerah: ${appliedDistrict ? `${appliedDistrict}, ` : ''}${appliedCity}`
@@ -969,22 +1329,40 @@ export default function HomePage() {
                 <Card sx={{ p: 5, textAlign: 'center', bgcolor: 'white' }}>
                   <SearchOffIcon sx={{ fontSize: 50, color: 'text.secondary', opacity: 0.55, mb: 1.5 }} />
                   <Typography variant="h6" sx={{ fontWeight: 700 }}>
-                    Menu Tidak Ditemukan
+                    {isNearbyFilterActive && !hasActiveFilter
+                      ? 'Belum Ada Menu di Jangkauan Ini'
+                      : 'Menu Tidak Ditemukan'}
                   </Typography>
                   <Typography variant="body2" color="text.secondary" sx={{ mt: 0.75, maxWidth: 500, mx: 'auto' }}>
                     {debouncedSearch && selectedCategoryName
-                      ? `Maaf, menu "${debouncedSearch}" pada kategori "${selectedCategoryName}" belum tersedia saat ini. Coba kata kunci lain atau pilih kategori lain.`
+                      ? `Maaf, menu "${debouncedSearch}" pada kategori "${selectedCategoryName}" belum tersedia di area ini.`
                       : debouncedSearch
-                      ? `Maaf, menu dengan kata kunci "${debouncedSearch}" tidak ditemukan. Coba periksa ejaan atau cari menu lainnya.`
+                      ? `Maaf, menu dengan kata kunci "${debouncedSearch}" tidak ditemukan di area ini.`
                       : selectedCategoryName
-                      ? `Belum ada menu yang tersedia pada kategori "${selectedCategoryName}" saat ini.`
+                      ? `Belum ada menu pada kategori "${selectedCategoryName}" di area ini.`
+                      : isNearbyFilterActive
+                      ? userLat !== null
+                        ? `Belum ada toko yang terdaftar dalam radius ${radiusKm} km dari lokasi Anda. Anda bisa memperluas radius atau tampilkan semua daerah.`
+                        : `Belum ada toko terdaftar di ${appliedDistrict ? `${appliedDistrict}, ` : ''}${appliedCity}. Tampilkan semua daerah untuk melihat seluruh toko.`
                       : 'Belum ada menu makanan yang tersedia saat ini.'}
                   </Typography>
-                  {hasActiveFilter && (
-                    <Button variant="contained" color="primary" onClick={handleResetAllFilters} sx={{ mt: 2.5 }}>
-                      Tampilkan Semua Menu
-                    </Button>
-                  )}
+                  <Stack direction="row" spacing={1.5} justifyContent="center" flexWrap="wrap" useFlexGap sx={{ mt: 2.5 }}>
+                    {hasActiveFilter && (
+                      <Button variant="contained" color="primary" onClick={handleResetAllFilters}>
+                        Tampilkan Semua Menu
+                      </Button>
+                    )}
+                    {isNearbyFilterActive && userLat !== null && radiusKm < 20 && (
+                      <Button variant="outlined" color="primary" onClick={() => handleRadiusChange(20)}>
+                        Perluas ke Radius 20 km
+                      </Button>
+                    )}
+                    {isNearbyFilterActive && (
+                      <Button variant="contained" color="secondary" onClick={handleResetLocation}>
+                        Tampilkan Semua Daerah
+                      </Button>
+                    )}
+                  </Stack>
                 </Card>
               ) : (
                 <Grid container spacing={2.5}>
@@ -1179,7 +1557,11 @@ export default function HomePage() {
                     Daftar Toko &amp; Kuliner
                   </Typography>
                   <Typography variant="body2" color="text.secondary">
-                    {userLat !== null && sortBy === 'location'
+                    {isNearbyFilterActive
+                      ? userLat !== null
+                        ? `Hanya toko terdekat dalam radius ${radiusKm} km${hasLocationInput ? ` • ${appliedDistrict ? `${appliedDistrict}, ` : ''}${appliedCity}` : ''}`
+                        : `Hanya toko di area ${appliedDistrict ? `${appliedDistrict}, ` : ''}${appliedCity}`
+                      : userLat !== null && sortBy === 'location'
                       ? `Diurutkan berdasarkan GPS (radius ${radiusKm} km)${hasLocationInput ? ` • ${appliedDistrict ? `${appliedDistrict}, ` : ''}${appliedCity}` : ''}`
                       : hasLocationInput
                       ? `Diurutkan berdasarkan kedekatan: ${appliedDistrict ? `${appliedDistrict}, ` : ''}${appliedCity}`
@@ -1192,22 +1574,42 @@ export default function HomePage() {
                 <Card sx={{ p: 5, textAlign: 'center', bgcolor: 'white' }}>
                   <StorefrontIcon sx={{ fontSize: 48, color: 'text.secondary', mb: 1.5 }} />
                   <Typography variant="h6" sx={{ fontWeight: 700 }}>
-                    {hasActiveFilter ? 'Toko atau Kuliner Tidak Ditemukan' : 'Belum Ada Toko yang Ditemukan'}
+                    {hasActiveFilter
+                      ? 'Toko atau Kuliner Tidak Ditemukan'
+                      : isNearbyFilterActive
+                      ? 'Belum Ada Toko di Jangkauan Ini'
+                      : 'Belum Ada Toko yang Ditemukan'}
                   </Typography>
                   <Typography variant="body2" color="text.secondary" sx={{ mt: 0.5, maxWidth: 500, mx: 'auto' }}>
                     {hasActiveFilter
                       ? `Tidak ada toko yang cocok dengan pencarian "${debouncedSearch || selectedCategoryName}". Silakan ubah kata kunci atau reset filter.`
+                      : isNearbyFilterActive
+                      ? userLat !== null
+                        ? `Belum ada toko dalam radius ${radiusKm} km dari lokasi Anda saat ini.`
+                        : `Belum ada toko terdaftar di ${appliedDistrict ? `${appliedDistrict}, ` : ''}${appliedCity}.`
                       : 'Belum ada pedagang yang mempublikasikan menu saat ini. Anda dapat mendaftar untuk membuka toko kuliner pertama!'}
                   </Typography>
-                  {hasActiveFilter ? (
-                    <Button variant="contained" color="primary" onClick={handleResetAllFilters} sx={{ mt: 2.5 }}>
-                      Tampilkan Semua Toko
-                    </Button>
-                  ) : (
-                    <Button variant="contained" color="secondary" href="/auth/register" sx={{ mt: 2.5 }}>
-                      Buka Toko Sekarang
-                    </Button>
-                  )}
+                  <Stack direction="row" spacing={1.5} justifyContent="center" flexWrap="wrap" useFlexGap sx={{ mt: 2.5 }}>
+                    {hasActiveFilter && (
+                      <Button variant="contained" color="primary" onClick={handleResetAllFilters}>
+                        Reset Pencarian
+                      </Button>
+                    )}
+                    {isNearbyFilterActive && userLat !== null && radiusKm < 20 && (
+                      <Button variant="outlined" color="primary" onClick={() => handleRadiusChange(20)}>
+                        Perluas ke Radius 20 km
+                      </Button>
+                    )}
+                    {isNearbyFilterActive ? (
+                      <Button variant="contained" color="secondary" onClick={handleResetLocation}>
+                        Tampilkan Semua Daerah
+                      </Button>
+                    ) : !hasActiveFilter ? (
+                      <Button variant="contained" color="secondary" href="/auth/register">
+                        Buka Toko Sekarang
+                      </Button>
+                    ) : null}
+                  </Stack>
                 </Card>
               ) : (
                 <Grid container spacing={2.5}>
@@ -1403,15 +1805,9 @@ export default function HomePage() {
                 <Select
                   label="Radius Jangkauan"
                   value={radiusKm}
-                  onChange={(e) => {
-                    const nextRadius = Number(e.target.value);
-                    setRadiusKm(nextRadius);
-                    setSortBy('location');
-                    if (userLat === null || userLng === null) {
-                      detectBrowserLocation(false);
-                    }
-                  }}
+                  onChange={(e) => handleRadiusChange(Number(e.target.value))}
                 >
+                  <MenuItem value={2}>Radius 2 km</MenuItem>
                   <MenuItem value={5}>Radius 5 km</MenuItem>
                   <MenuItem value={10}>Radius 10 km</MenuItem>
                   <MenuItem value={20}>Radius 20 km</MenuItem>
@@ -1426,6 +1822,7 @@ export default function HomePage() {
                 fullWidth
                 value={cityInput}
                 onChange={(e) => {
+                  setLocationMode(e.target.value.trim() || districtInput.trim() ? 'manual' : 'all');
                   setUserLat(null);
                   setUserLng(null);
                   setGpsStatusText(null);
@@ -1439,6 +1836,7 @@ export default function HomePage() {
                 fullWidth
                 value={districtInput}
                 onChange={(e) => {
+                  setLocationMode(cityInput.trim() || e.target.value.trim() ? 'manual' : 'all');
                   setUserLat(null);
                   setUserLng(null);
                   setGpsStatusText(null);
@@ -1474,11 +1872,11 @@ export default function HomePage() {
           </Stack>
         </DialogContent>
         <DialogActions sx={{ px: { xs: 2, sm: 3 }, py: 2, justifyContent: 'space-between', flexWrap: 'wrap', gap: 1 }}>
-          <Button color="inherit" onClick={handleResetLocation} disabled={!hasLocationInput}>
+          <Button color="inherit" onClick={handleResetLocation} disabled={!hasLocationFilter}>
             Reset Semua Daerah
           </Button>
           <Button variant="contained" onClick={() => setLocationDialogOpen(false)}>
-            Terapkan
+            Tutup
           </Button>
         </DialogActions>
       </Dialog>

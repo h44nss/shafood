@@ -112,6 +112,59 @@ async function runPhase6Tests() {
   assert.strictEqual(farKm <= 10, false);
   console.log(`   ✓ Haversine distance verified (near: ${nearKm} km, far: ${farKm} km)`);
 
+  // 6. Strict Nearby Filter vs All Stores Fallback & Stay Movement Threshold
+  console.log('6. Testing strict nearby filter (address + radius) and stay threshold...');
+  function filterStoresByNearby(storeList, criteria) {
+    if (!criteria.nearbyOnly) return storeList;
+    const hasGps = typeof criteria.lat === 'number' && typeof criteria.lng === 'number';
+    const radius = criteria.radiusKm || 10;
+    return storeList.filter((s) => {
+      if (hasGps && typeof s.lat === 'number' && typeof s.lng === 'number') {
+        return calculateHaversineKm(criteria.lat, criteria.lng, s.lat, s.lng) <= radius;
+      }
+      const loc = calculateLocationTier(s.city, s.district, criteria.city, criteria.district);
+      if (criteria.district) return loc.tier === 1;
+      if (criteria.city) return loc.tier <= 2;
+      return false;
+    });
+  }
+
+  const geoStores = [
+    { id: 'g1', name: 'Warung Dekat BSD', city: 'Tangerang', district: 'Pagedangan', lat: -6.298, lng: 106.666 },
+    { id: 'g2', name: 'Kedai Bintaro', city: 'Tangerang Selatan', district: 'Pondok Aren', lat: -6.274, lng: 106.716 },
+    { id: 'g3', name: 'Sate Bandung', city: 'Bandung', district: 'Coblong', lat: -6.917, lng: 107.619 },
+  ];
+
+  // Unfiltered default -> shows ALL 3 stores
+  const allShown = filterStoresByNearby(geoStores, { nearbyOnly: false });
+  assert.strictEqual(allShown.length, 3);
+
+  // GPS + 5 km radius at BSD (-6.300, 106.636) -> shows only Warung Dekat BSD (~3.3 km), hides Bintaro (~9.3 km) and Bandung
+  const within5km = filterStoresByNearby(geoStores, {
+    nearbyOnly: true,
+    lat: -6.300,
+    lng: 106.636,
+    radiusKm: 5,
+  });
+  assert.strictEqual(within5km.length, 1);
+  assert.strictEqual(within5km[0].id, 'g1');
+
+  // GPS + 10 km radius at BSD -> shows both Warung Dekat BSD and Kedai Bintaro, still hides Bandung
+  const within10km = filterStoresByNearby(geoStores, {
+    nearbyOnly: true,
+    lat: -6.300,
+    lng: 106.636,
+    radiusKm: 10,
+  });
+  assert.strictEqual(within10km.length, 2);
+
+  // Stay threshold (< 0.15 km movement ignored, >= 0.15 km triggers auto-filter)
+  const stayMoveKm = calculateHaversineKm(-6.3003, 106.6365, -6.3005, 106.6368);
+  assert.strictEqual(stayMoveKm < 0.15, true, `Expected stay jitter < 0.15 km, got ${stayMoveKm}`);
+  const realMoveKm = calculateHaversineKm(-6.3003, 106.6365, -6.2950, 106.6365);
+  assert.strictEqual(realMoveKm >= 0.15, true, `Expected real move >= 0.15 km, got ${realMoveKm}`);
+  console.log('   ✓ Strict nearby radius/region filtering and stay threshold verified');
+
   console.log('\n🎉 ALL PHASE 6 TESTS PASSED SUCCESSFULLY!\n');
 }
 
