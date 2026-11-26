@@ -1,0 +1,281 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider  = "postgresql"
+  url       = env("DATABASE_URL")
+  directUrl = env("DIRECT_URL")
+}
+
+enum UserRole {
+  SUPER_ADMIN
+  MERCHANT
+  CUSTOMER
+}
+
+enum UserStatus {
+  PENDING
+  ACTIVE
+  SUSPENDED
+}
+
+enum StoreStatus {
+  DRAFT
+  PUBLISHED
+  PAUSED
+  SUSPENDED
+}
+
+enum ProductStatus {
+  DRAFT
+  ACTIVE
+  INACTIVE
+  OUT_OF_STOCK
+}
+
+enum OrderIntentStatus {
+  CREATED
+  WHATSAPP_READY
+  CANCELLED
+  EXPIRED
+}
+
+model User {
+  id              String           @id @default(uuid()) @db.Uuid
+  name            String           @db.VarChar(120)
+  email           String           @unique @db.VarChar(255)
+  passwordHash    String           @db.Text
+  role            UserRole
+  status          UserStatus       @default(ACTIVE)
+  emailVerifiedAt DateTime?        @db.Timestamp(6)
+  lastLoginAt     DateTime?        @db.Timestamp(6)
+  createdAt       DateTime         @default(now()) @db.Timestamp(6)
+  updatedAt       DateTime         @updatedAt @db.Timestamp(6)
+
+  merchantProfile MerchantProfile?
+  customerProfile CustomerProfile?
+
+  @@map("users")
+}
+
+model MerchantProfile {
+  id        String   @id @default(uuid()) @db.Uuid
+  userId    String   @unique @db.Uuid
+  ownerName String   @db.VarChar(120)
+  phone     String   @db.VarChar(20)
+  createdAt DateTime @default(now()) @db.Timestamp(6)
+  updatedAt DateTime @updatedAt @db.Timestamp(6)
+
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  store     Store?
+
+  @@map("merchant_profiles")
+}
+
+model CustomerProfile {
+  id        String   @id @default(uuid()) @db.Uuid
+  userId    String   @unique @db.Uuid
+  phone     String   @db.VarChar(20)
+  createdAt DateTime @default(now()) @db.Timestamp(6)
+  updatedAt DateTime @updatedAt @db.Timestamp(6)
+
+  user         User             @relation(fields: [userId], references: [id], onDelete: Cascade)
+  address      CustomerAddress?
+  cart         Cart?
+  orderIntents OrderIntent[]
+
+  @@map("customer_profiles")
+}
+
+model Store {
+  id           String      @id @default(uuid()) @db.Uuid
+  merchantId   String      @unique @db.Uuid
+  name         String      @db.VarChar(150)
+  slug         String      @unique @db.VarChar(180)
+  description  String?     @db.Text
+  logoUrl      String?     @db.Text
+  bannerUrl    String?     @db.Text
+  province     String      @db.VarChar(100)
+  city         String      @db.VarChar(100)
+  district     String      @db.VarChar(100)
+  fullAddress  String      @db.Text
+  latitude     Decimal?    @db.Decimal(10, 7)
+  longitude    Decimal?    @db.Decimal(10, 7)
+  openingHours Json?       @db.JsonB
+  status       StoreStatus @default(DRAFT)
+  createdAt    DateTime    @default(now()) @db.Timestamp(6)
+  updatedAt    DateTime    @updatedAt @db.Timestamp(6)
+
+  merchant        MerchantProfile       @relation(fields: [merchantId], references: [id], onDelete: Cascade)
+  whatsappSetting StoreWhatsAppSetting?
+  products        Product[]
+  carts           Cart[]
+  orderIntents    OrderIntent[]
+
+  @@index([status, city, district])
+  @@map("stores")
+}
+
+model StoreWhatsAppSetting {
+  id              String   @id @default(uuid()) @db.Uuid
+  storeId         String   @unique @db.Uuid
+  whatsappNumber  String   @db.VarChar(20)
+  messageTemplate String   @db.Text
+  isActive        Boolean  @default(true)
+  updatedAt       DateTime @updatedAt @db.Timestamp(6)
+
+  store Store @relation(fields: [storeId], references: [id], onDelete: Cascade)
+
+  @@map("store_whatsapp_settings")
+}
+
+model Category {
+  id          String    @id @default(uuid()) @db.Uuid
+  name        String    @unique @db.VarChar(100)
+  slug        String    @unique @db.VarChar(120)
+  description String?   @db.Text
+  imageUrl    String?   @db.Text
+  isActive    Boolean   @default(true)
+  sortOrder   Int       @default(0)
+  createdAt   DateTime  @default(now()) @db.Timestamp(6)
+  updatedAt   DateTime  @updatedAt @db.Timestamp(6)
+
+  products Product[]
+
+  @@map("categories")
+}
+
+model Product {
+  id          String        @id @default(uuid()) @db.Uuid
+  storeId     String        @db.Uuid
+  categoryId  String        @db.Uuid
+  name        String        @db.VarChar(180)
+  slug        String        @db.VarChar(200)
+  description String?       @db.Text
+  price       Decimal       @db.Decimal(14, 2)
+  stock       Int           @default(0)
+  imageUrl    String?       @db.Text
+  status      ProductStatus @default(DRAFT)
+  createdAt   DateTime      @default(now()) @db.Timestamp(6)
+  updatedAt   DateTime      @updatedAt @db.Timestamp(6)
+
+  store      Store       @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  category   Category    @relation(fields: [categoryId], references: [id], onDelete: Restrict)
+  cartItems  CartItem[]
+  orderItems OrderItem[]
+
+  @@unique([storeId, slug])
+  @@index([storeId, status])
+  @@index([categoryId, status])
+  @@map("products")
+}
+
+model CustomerAddress {
+  id            String   @id @default(uuid()) @db.Uuid
+  customerId    String   @unique @db.Uuid
+  recipientName String   @db.VarChar(120)
+  phone         String   @db.VarChar(20)
+  province      String   @db.VarChar(100)
+  city          String   @db.VarChar(100)
+  district      String   @db.VarChar(100)
+  postalCode    String?  @db.VarChar(10)
+  addressDetail String   @db.Text
+  latitude      Decimal? @db.Decimal(10, 7)
+  longitude     Decimal? @db.Decimal(10, 7)
+  createdAt     DateTime @default(now()) @db.Timestamp(6)
+  updatedAt     DateTime @updatedAt @db.Timestamp(6)
+
+  customer CustomerProfile @relation(fields: [customerId], references: [id], onDelete: Cascade)
+
+  @@map("customer_addresses")
+}
+
+model Cart {
+  id         String   @id @default(uuid()) @db.Uuid
+  customerId String   @unique @db.Uuid
+  storeId    String?  @db.Uuid
+  createdAt  DateTime @default(now()) @db.Timestamp(6)
+  updatedAt  DateTime @updatedAt @db.Timestamp(6)
+
+  customer CustomerProfile @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  store    Store?          @relation(fields: [storeId], references: [id], onDelete: SetNull)
+  items    CartItem[]
+
+  @@map("carts")
+}
+
+model CartItem {
+  id        String   @id @default(uuid()) @db.Uuid
+  cartId    String   @db.Uuid
+  productId String   @db.Uuid
+  quantity  Int
+  createdAt DateTime @default(now()) @db.Timestamp(6)
+  updatedAt DateTime @updatedAt @db.Timestamp(6)
+
+  cart    Cart    @relation(fields: [cartId], references: [id], onDelete: Cascade)
+  product Product @relation(fields: [productId], references: [id], onDelete: Cascade)
+
+  @@unique([cartId, productId])
+  @@map("cart_items")
+}
+
+model OrderIntent {
+  id                     String            @id @default(uuid()) @db.Uuid
+  orderNumber            String            @unique @db.VarChar(30)
+  customerId             String            @db.Uuid
+  storeId                String            @db.Uuid
+  status                 OrderIntentStatus @default(CREATED)
+  customerNameSnapshot   String            @db.VarChar(120)
+  customerPhoneSnapshot  String            @db.VarChar(20)
+  recipientNameSnapshot  String            @db.VarChar(120)
+  deliveryPhoneSnapshot  String            @db.VarChar(20)
+  provinceSnapshot       String            @db.VarChar(100)
+  citySnapshot           String            @db.VarChar(100)
+  districtSnapshot       String            @db.VarChar(100)
+  addressSnapshot        String            @db.Text
+  subtotal               Decimal           @db.Decimal(14, 2)
+  whatsappNumberSnapshot String            @db.VarChar(20)
+  templateSnapshot       String            @db.Text
+  messageSnapshot        String            @db.Text
+  whatsappOpenedAt       DateTime?         @db.Timestamp(6)
+  createdAt              DateTime          @default(now()) @db.Timestamp(6)
+  updatedAt              DateTime          @updatedAt @db.Timestamp(6)
+
+  customer CustomerProfile @relation(fields: [customerId], references: [id], onDelete: Restrict)
+  store    Store           @relation(fields: [storeId], references: [id], onDelete: Restrict)
+  items    OrderItem[]
+
+  @@index([customerId, createdAt])
+  @@index([storeId, createdAt])
+  @@map("order_intents")
+}
+
+model OrderItem {
+  id                 String   @id @default(uuid()) @db.Uuid
+  orderIntentId      String   @db.Uuid
+  productId          String?  @db.Uuid
+  productNameSnapshot String  @db.VarChar(180)
+  unitPriceSnapshot  Decimal  @db.Decimal(14, 2)
+  quantity           Int
+  lineSubtotal       Decimal  @db.Decimal(14, 2)
+
+  orderIntent OrderIntent @relation(fields: [orderIntentId], references: [id], onDelete: Cascade)
+  product     Product?    @relation(fields: [productId], references: [id], onDelete: SetNull)
+
+  @@map("order_items")
+}
+
+model AuditLog {
+  id         String   @id @default(uuid()) @db.Uuid
+  userId     String?  @db.Uuid
+  action     String   @db.VarChar(100)
+  resource   String   @db.VarChar(100)
+  resourceId String?  @db.VarChar(100)
+  details    Json?    @db.JsonB
+  ipAddress  String?  @db.VarChar(45)
+  createdAt  DateTime @default(now()) @db.Timestamp(6)
+
+  @@index([action, createdAt])
+  @@map("audit_logs")
+}
